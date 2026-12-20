@@ -1,0 +1,603 @@
+/*
+  queue_redis: jobs for the BinX queue package, kept in Redis (or Valkey).
+
+    import queue
+    import queue_redis
+
+    let s = queue_redis.on_redis("redis://127.0.0.1:6379")?
+    queue.push(s, queue.job("send_receipt", "1043"))?
+
+  Every change to a job is one Lua script, which Redis runs whole: two
+  workers never take the same job, and a job is never half moved. Every
+  key starts with the same hash tag (`{binx-queue}` by default), so the
+  scripts work on Redis Cluster too, and several apps can share a server
+  with prefixes of their own.
+
+  The keys, for a prefix p:
+
+    p:next                 the last id given
+    p:job:<id>             a job (a hash: every field a store keeps)
+    p:ready:<queue>:<pri>  waiting jobs of a queue and priority, by when due
+    p:prios:<queue>        the priorities with jobs waiting, lowest first
+    p:state:<state>        every job in a state, by id
+    p:all                  every job, by id
+    p:running              running jobs, by when they started (rescue)
+    p:finished             finished jobs, by when (prune)
+    p:held                 unique keys and the job holding each
+    p:counts               jobs per queue and state ("emails/ready")
+    p:kv:<key>, p:list:<key>   locks, counters, values and lists (Coord)
+    p:wake                 the channel told of each queue a job goes to
+*/
+
+import queue
+import redis
+import time
+
+// ================================================================ the store
+
+/*
+  The store on a Redis server: a pool of 8 connections, and a subscriber
+  that wakes workers when a job is pushed. `url` is as the redis package
+  reads it (redis://, rediss:// for TLS, a password, a database number).
+*/
+fn on_redis(url: String) -> queue.Store! {
+  on_redis_with(url, "\{binx-queue}")
+}
+
+/*
+  The same, with a prefix of your own for every key: several apps on one
+  server, or tests. A prefix in braces (`{shop-jobs}`) keeps every key on
+  one node of a cluster, as the scripts need; without braces they're added.
+*/
+fn on_redis_with(url: String, prefix: String) -> queue.Store! {
+  // The pool connects at once: a server that's down fails here.
+  let db = redis.pool(url, 8)?
+  var s = redis_store(db, prefix)
+  let close = s.close
+  s.close = fn() {
+    close()
+    db.close()
+  }
+  s
+}
+
+/*
+  The store on a connection you hold: a pool, a cluster
+  (`redis.cluster(...)`), Sentinel or a ring. Closing it is yours to do.
+*/
+fn store(db: redis.Conn) -> queue.Store {
+  redis_store(db, "\{binx-queue}")
+}
+
+// The same, with a prefix of your own.
+fn store_with(db: redis.Conn, prefix: String) -> queue.Store {
+  redis_store(db, prefix)
+}
+
+// The prefix as the keys use it: with a hash tag.
+fn tagged(prefix: String) -> String {
+  if prefix.contains("\{") and prefix.contains("}") {
+    return prefix
+  }
+  "\{{prefix}}"
+}
+
+// The scripts, ready to run (each sent by its SHA-1 after the first time).
+type Scripts {
+  push: redis.Script
+  claim: redis.Script
+  finish: redis.Script
+  touch: redis.Script
+  list: redis.Script
+  change: redis.Script
+  clear: redis.Script
+  rescue: redis.Script
+  prune: redis.Script
+  add: redis.Script
+  append: redis.Script
+  take: redis.Script
+}
+
+private fn scripts() -> Scripts {
+  Scripts(redis.script(PUSH_LUA), redis.script(CLAIM_LUA), redis.script(FINISH_LUA),
+    redis.script(TOUCH_LUA), redis.script(LIST_LUA), redis.script(CHANGE_LUA),
+    redis.script(CLEAR_LUA), redis.script(RESCUE_LUA), redis.script(PRUNE_LUA),
+    redis.script(ADD_LUA), redis.script(APPEND_LUA), redis.script(TAKE_LUA))
+}
+
+private fn redis_store(db: redis.Conn, prefix: String) -> queue.Store {
+  let p = tagged(prefix)
+  let k = scripts()
+
+  let c = queue.Coord(
+    fn(key: String, ms: Int) -> Bool! {
+    var args = ["SET", "{p}:kv:{key}", "locked", "NX"]
+    if ms > 0 {
+      args.push("PX")
+      args.push("{ms}")
+    }
+    let r = db.do(args)?
+    (r.text() ?? "") == "OK"
+  },
+    fn(key: String) -> ! {
+    let _ = db.do(["DEL", "{p}:kv:{key}"])?
+  },
+    fn(key: String, by: Int, ms: Int) -> Int! {
+    let r = db.eval(k.add, ["{p}:kv:{key}"], ["{by}", "{ms}"])?
+    r.int() ?? 0
+  },
+    fn(key: String) -> String?! {
+    let r = db.do(["GET", "{p}:kv:{key}"])?
+    r.text()
+  },
+    fn(key: String, value: String, ms: Int) -> ! {
+    // A value replaces a list of the same name, as on the other stores.
+    let _ = db.do(["DEL", "{p}:list:{key}"])?
+    var args = ["SET", "{p}:kv:{key}", value]
+    if ms > 0 {
+      args.push("PX")
+      args.push("{ms}")
+    }
+    let _ = db.do(args)?
+  },
+    fn(key: String) -> ! {
+    let _ = db.do(["DEL", "{p}:kv:{key}", "{p}:list:{key}"])?
+  },
+    fn(key: String, value: String, ms: Int) -> Int! {
+    let r = db.eval(k.append, ["{p}:list:{key}"], [value, "{ms}"])?
+    r.int() ?? 0
+  },
+    fn(key: String) -> String?! {
+    let r = db.do(["LPOP", "{p}:list:{key}"])?
+    r.text()
+  },
+    fn(key: String) -> List[String]! {
+    let r = db.eval(k.take, ["{p}:list:{key}"], [])?
+    r.strings()
+  },
+  )
+
+  queue.Store(
+    "redis",
+    fn(jobs: List[queue.Job]) -> List[Int]! { push(db, k, p, jobs) },
+    fn(name: String, n: Int) -> List[queue.Job]! {
+    let r = db.eval(k.claim, [p], [p, "{time.now().unix_ms()}", name, "{n}"])?
+    var jobs: List[queue.Job] = []
+    for x in r.list() {
+      jobs.push(job_of(fields(x)))
+    }
+    jobs
+  },
+    fn(j: queue.Job, f: queue.Finish) -> ! {
+    var done = j
+    done.exceptions = f.errors
+    let back = if f.counted { 0 } else { 1 }
+    let _ = db.eval(k.finish, [p], [p, "{time.now().unix_ms()}", "{j.id}", f.state, f.error, f.result,
+      queue.options_of(done), "{back}", "{f.retry_in_ms}"])?
+  },
+    fn(id: Int, progress: String) -> ! {
+    let _ = db.eval(k.touch, [p], [p, "{id}", progress])?
+  },
+    fn(id: Int) -> queue.Stored?! {
+    let r = db.do(["HGETALL", "{p}:job:{id}"])?
+    let f = fields(r)
+    if f.len() == 0 {
+      return none
+    }
+    stored_of(f)
+  },
+    fn(state: String, name: String, n: Int) -> List[queue.Stored]! {
+    let r = db.eval(k.list, [p], [p, state, name, "{n}"])?
+    var out: List[queue.Stored] = []
+    for x in r.list() {
+      out.push(stored_of(fields(x)))
+    }
+    out
+  },
+    fn(id: Int, what: String) -> Bool! {
+    if what != "retry" and what != "cancel" and what != "delete" {
+      return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+    }
+    let r = db.eval(k.change, [p], [p, "{time.now().unix_ms()}", "{id}", what])?
+    (r.int() ?? 0) == 1
+  },
+    fn(name: String, state: String) -> Int! {
+    let r = db.eval(k.clear, [p], [p, name, state])?
+    r.int() ?? 0
+  },
+    fn() -> Map[String, Int]! {
+    let r = db.do(["HGETALL", "{p}:counts"])?
+    let all = r.map()
+    var out: Map[String, Int] = {}
+    for name in all.keys() {
+      let n = (all[name] ?? redis.Nil).int() ?? 0
+      if n > 0 {
+        out[name] = n
+      }
+    }
+    out
+  },
+    fn(grace: Int) -> Int! {
+    let r = db.eval(k.rescue, [p], [p, "{time.now().unix_ms()}", "{grace}"])?
+    r.int() ?? 0
+  },
+    fn(ms: Int) -> Int! {
+    let r = db.eval(k.prune, [p], [p, "{time.now().unix_ms() - ms}"])?
+    r.int() ?? 0
+  },
+    fn(names: List[String]) -> queue.Wake?! {
+    // Through the connection's own address: a pool, a cluster (where
+    // every node passes the message on) or a ring.
+    let sub = db.subscribe(["{p}:wake"])?
+    let out: Channel[String] = channel()
+    spawn forward(sub, names, out)
+    // Closing the subscriber ends `forward`, which closes `out`.
+    queue.Wake(out, fn() { sub.close() })
+  },
+    c,
+    fn() {},
+  )
+}
+
+// Pushed queues the worker serves, to the worker; ends with the subscriber.
+private fn forward(sub: redis.Subscriber, names: List[String], out: Channel[String]) {
+  while true {
+    let m = sub.receive() catch ignored {
+      out.close()
+      return
+    }
+    if queue.listed(names, m.payload) {
+      out.send(m.payload)
+    }
+  }
+}
+
+private fn push(db: redis.Conn, k: Scripts, p: String, jobs: List[queue.Job]) -> List[Int]! {
+  var ids: List[Int] = []
+  for j in jobs {
+    let now = time.now().unix_ms()
+    let hold = if j.unique_for_ms > 0 { "{now + j.unique_for_ms}" } else { "" }
+    let r = db.eval(k.push, [p], [p, "{now}", j.queue, j.kind, j.payload, "{j.priority}",
+      "{j.max_attempts}", "{j.timeout_ms}", "{queue.first_run(j, now)}", j.unique_key ?? "",
+      j.trace, queue.options_of(j), hold])?
+    ids.push(r.int() ?? 0)
+  }
+  ids
+}
+
+// ================================================================ jobs from their hashes
+
+// A hash's fields: HGETALL's answer, or a script's.
+private fn fields(r: redis.Reply) -> Map[String, String] {
+  let all = r.map()
+  var out: Map[String, String] = {}
+  for k in all.keys() {
+    out[k] = (all[k] ?? redis.Nil).text() ?? ""
+  }
+  out
+}
+
+private fn num(f: Map[String, String], name: String, otherwise: Int) -> Int {
+  (f[name] ?? "").to_int() ?? otherwise
+}
+
+private fn job_of(f: Map[String, String]) -> queue.Job {
+  let key = f["unique_key"] ?? ""
+  let j = queue.Job(num(f, "id", 0), f["kind"] ?? "", f["payload"] ?? "", f["queue"] ?? "",
+    num(f, "priority", 0), num(f, "attempt", 0), num(f, "max_attempts", 1),
+    num(f, "timeout_ms", 900_000), 0, 0, if key == "" { none } else { key }, f["trace"] ?? "", 0,
+    false, [], 0, 0, 0, false, {})
+  queue.with_options(j, f["options"] ?? "")
+}
+
+private fn stored_of(f: Map[String, String]) -> queue.Stored {
+  let j = job_of(f)
+  queue.Stored(j.id, j.queue, j.kind, j.payload, f["state"] ?? "", j.attempt, j.max_attempts,
+    f["last_error"] ?? "", f["result"] ?? "", f["progress"] ?? "", num(f, "run_at", 0), j.meta)
+}
+
+// ================================================================ the scripts
+
+/*
+  What every script shares. Ids are written with 15 digits in the sorted
+  sets, so jobs due at the same moment come out by id.
+*/
+let PRELUDE = """
+local function member(id) return string.format('%015d', tonumber(id)) end
+
+local function count(p, q, st, d)
+  local f = q .. '/' .. st
+  local v = redis.call('HINCRBY', p .. ':counts', f, d)
+  if v <= 0 then redis.call('HDEL', p .. ':counts', f) end
+end
+
+local function wait(p, id, q, pri, at)
+  local m = member(id)
+  redis.call('ZADD', p .. ':ready:' .. q .. ':' .. pri, at, m)
+  redis.call('ZADD', p .. ':prios:' .. q, tonumber(pri), pri)
+end
+
+local function unwait(p, id, q, pri)
+  local k = p .. ':ready:' .. q .. ':' .. pri
+  redis.call('ZREM', k, member(id))
+  if redis.call('ZCARD', k) == 0 then redis.call('ZREM', p .. ':prios:' .. q, pri) end
+end
+
+local function move(p, id, q, from, to)
+  local m = member(id)
+  redis.call('ZREM', p .. ':state:' .. from, m)
+  redis.call('ZADD', p .. ':state:' .. to, tonumber(id), m)
+  count(p, q, from, -1)
+  count(p, q, to, 1)
+end
+
+local function release(p, id)
+  local jk = p .. ':job:' .. id
+  local held = redis.call('HGET', jk, 'unique_hold')
+  if held and held ~= '' then
+    if redis.call('HGET', p .. ':held', held) == tostring(id) then
+      redis.call('HDEL', p .. ':held', held)
+    end
+    redis.call('HSET', jk, 'unique_hold', '')
+  end
+end
+
+local function drop(p, id)
+  local jk = p .. ':job:' .. id
+  local j = redis.call('HMGET', jk, 'queue', 'state', 'priority')
+  if not j[1] then return 0 end
+  local m = member(id)
+  if j[2] == 'ready' then unwait(p, id, j[1], j[3]) end
+  release(p, id)
+  redis.call('ZREM', p .. ':state:' .. j[2], m)
+  redis.call('ZREM', p .. ':running', m)
+  redis.call('ZREM', p .. ':finished', m)
+  redis.call('ZREM', p .. ':all', m)
+  count(p, j[1], j[2], -1)
+  redis.call('DEL', jk)
+  return 1
+end
+"""
+
+/*
+  Pushes one job: its id, or the id of the job holding its unique key. A
+  hold whose time is over lets the key go first.
+*/
+let PUSH_LUA = PRELUDE + "\n" + """
+local p, now, q = ARGV[1], tonumber(ARGV[2]), ARGV[3]
+local key = ARGV[10]
+if key ~= '' then
+  local held = redis.call('HGET', p .. ':held', key)
+  if held then
+    local hu = redis.call('HGET', p .. ':job:' .. held, 'hold_until')
+    if hu and hu ~= '' and tonumber(hu) <= now then
+      redis.call('HDEL', p .. ':held', key)
+      redis.call('HSET', p .. ':job:' .. held, 'unique_hold', '')
+    else
+      return tonumber(held)
+    end
+  end
+end
+local id = redis.call('INCR', p .. ':next')
+local pri = tostring(tonumber(ARGV[6]))
+redis.call('HSET', p .. ':job:' .. id,
+  'id', id, 'queue', q, 'kind', ARGV[4], 'payload', ARGV[5], 'state', 'ready',
+  'priority', pri, 'attempt', 0, 'max_attempts', ARGV[7], 'timeout_ms', ARGV[8],
+  'run_at', ARGV[9], 'unique_key', key, 'trace', ARGV[11], 'options', ARGV[12],
+  'last_error', '', 'result', '', 'progress', '', 'unique_hold', key,
+  'hold_until', ARGV[13], 'inserted_at', now, 'started_at', '', 'finished_at', '')
+wait(p, id, q, pri, ARGV[9])
+redis.call('ZADD', p .. ':state:ready', id, member(id))
+redis.call('ZADD', p .. ':all', id, member(id))
+count(p, q, 'ready', 1)
+if key ~= '' then redis.call('HSET', p .. ':held', key, id) end
+redis.call('PUBLISH', p .. ':wake', q)
+return id
+"""
+
+/*
+  Takes up to n jobs of a queue that are due: lowest priority first, then
+  the earliest due, then the lowest id. Each is running, with one more
+  attempt; its fields come back.
+*/
+let CLAIM_LUA = PRELUDE + "\n" + """
+local p, now, q, n = ARGV[1], tonumber(ARGV[2]), ARGV[3], tonumber(ARGV[4])
+local out = \{}
+for _, pri in ipairs(redis.call('ZRANGE', p .. ':prios:' .. q, 0, -1)) do
+  if #out >= n then break end
+  local k = p .. ':ready:' .. q .. ':' .. pri
+  for _, m in ipairs(redis.call('ZRANGEBYSCORE', k, '-inf', now, 'LIMIT', 0, n - #out)) do
+    local id = tostring(tonumber(m))
+    local jk = p .. ':job:' .. id
+    unwait(p, id, q, pri)
+    redis.call('HINCRBY', jk, 'attempt', 1)
+    redis.call('HSET', jk, 'state', 'running', 'started_at', now)
+    local opts = redis.call('HGET', jk, 'options') or ''
+    if string.find(opts, '"unique_until_start":true', 1, true) then release(p, id) end
+    move(p, id, q, 'ready', 'running')
+    redis.call('ZADD', p .. ':running', now, m)
+    table.insert(out, redis.call('HGETALL', jk))
+  end
+end
+return out
+"""
+
+// How a running job's attempt ended; a job that isn't running is left.
+let FINISH_LUA = PRELUDE + "\n" + """
+local p, now, id, st = ARGV[1], tonumber(ARGV[2]), ARGV[3], ARGV[4]
+local jk = p .. ':job:' .. id
+local j = redis.call('HMGET', jk, 'state', 'queue', 'priority')
+if j[1] ~= 'running' then return 0 end
+local q, pri, m = j[2], j[3], member(id)
+-- An attempt that didn't count is given back (never "-0": Redis 6.2's
+-- Lua writes it that way, and HINCRBY refuses it).
+if ARGV[8] == '1' then redis.call('HINCRBY', jk, 'attempt', -1) end
+redis.call('HSET', jk, 'state', st, 'last_error', ARGV[5], 'result', ARGV[6], 'options', ARGV[7])
+redis.call('ZREM', p .. ':running', m)
+move(p, id, q, 'running', st)
+if st == 'ready' then
+  local at = now + tonumber(ARGV[9])
+  redis.call('HSET', jk, 'run_at', at, 'finished_at', '')
+  wait(p, id, q, pri, at)
+else
+  redis.call('HSET', jk, 'finished_at', now)
+  redis.call('ZADD', p .. ':finished', now, m)
+  if st == 'dead' or st == 'cancelled' then release(p, id) end
+end
+return 1
+"""
+
+let TOUCH_LUA = """
+local jk = ARGV[1] .. ':job:' .. ARGV[2]
+if redis.call('EXISTS', jk) == 1 then redis.call('HSET', jk, 'progress', ARGV[3]) end
+return 1
+"""
+
+// Jobs in a state ("" for any) and queue ("" for any), by id, at most n.
+let LIST_LUA = """
+local p, st, q, n = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
+local src = p .. ':all'
+if st ~= '' then src = p .. ':state:' .. st end
+local out = \{}
+local from = 0
+while #out < n do
+  local ms = redis.call('ZRANGE', src, from, from + 199)
+  if #ms == 0 then break end
+  for _, m in ipairs(ms) do
+    local f = redis.call('HGETALL', p .. ':job:' .. tonumber(m))
+    if #f > 0 then
+      local keep = q == ''
+      if not keep then
+        for i = 1, #f, 2 do
+          if f[i] == 'queue' then keep = f[i + 1] == q end
+        end
+      end
+      if keep then table.insert(out, f) end
+      if #out >= n then break end
+    end
+  end
+  from = from + 200
+end
+return out
+"""
+
+/*
+  retry (a dead or cancelled job back to ready, taking its unique key back
+  if nobody holds it), cancel (a job that waits) or delete (one that isn't
+  running): 1 if it applied.
+*/
+let CHANGE_LUA = PRELUDE + "\n" + """
+local p, now, id, what = ARGV[1], tonumber(ARGV[2]), ARGV[3], ARGV[4]
+local jk = p .. ':job:' .. id
+local j = redis.call('HMGET', jk, 'state', 'queue', 'priority', 'unique_key')
+if not j[1] then return 0 end
+local st, q, pri, key = j[1], j[2], j[3], j[4]
+local m = member(id)
+if what == 'retry' then
+  if st ~= 'dead' and st ~= 'cancelled' then return 0 end
+  redis.call('HSET', jk, 'state', 'ready', 'attempt', 0, 'run_at', now, 'finished_at', '')
+  redis.call('ZREM', p .. ':finished', m)
+  move(p, id, q, st, 'ready')
+  wait(p, id, q, pri, now)
+  if key and key ~= '' and not redis.call('HGET', p .. ':held', key) then
+    redis.call('HSET', p .. ':held', key, id)
+    redis.call('HSET', jk, 'unique_hold', key)
+  end
+  redis.call('PUBLISH', p .. ':wake', q)
+  return 1
+end
+if what == 'cancel' then
+  if st ~= 'ready' then return 0 end
+  unwait(p, id, q, pri)
+  redis.call('HSET', jk, 'state', 'cancelled', 'finished_at', now)
+  redis.call('ZADD', p .. ':finished', now, m)
+  move(p, id, q, 'ready', 'cancelled')
+  release(p, id)
+  return 1
+end
+if st == 'running' then return 0 end
+return drop(p, id)
+"""
+
+// Removes the jobs of a queue ("" for all) in a state ("" for every state
+// but running): how many.
+let CLEAR_LUA = PRELUDE + "\n" + """
+local p, q, st = ARGV[1], ARGV[2], ARGV[3]
+local states = \{st}
+if st == '' then states = \{'ready', 'done', 'dead', 'cancelled'} end
+local n = 0
+for _, s in ipairs(states) do
+  for _, m in ipairs(redis.call('ZRANGE', p .. ':state:' .. s, 0, -1)) do
+    local id = tostring(tonumber(m))
+    if q == '' or redis.call('HGET', p .. ':job:' .. id, 'queue') == q then
+      n = n + drop(p, id)
+    end
+  end
+end
+return n
+"""
+
+/*
+  Running jobs whose worker stopped answering (past their time limit and
+  `grace` ms more): back to ready, or dead after their last try.
+*/
+let RESCUE_LUA = PRELUDE + "\n" + """
+local p, now, grace = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
+local n = 0
+for _, m in ipairs(redis.call('ZRANGEBYSCORE', p .. ':running', '-inf', now - grace)) do
+  local id = tostring(tonumber(m))
+  local jk = p .. ':job:' .. id
+  local j = redis.call('HMGET', jk, 'started_at', 'timeout_ms', 'attempt', 'max_attempts', 'queue', 'priority')
+  if j[1] and tonumber(j[1]) < now - (tonumber(j[2]) + grace) then
+    local q, pri = j[5], j[6]
+    redis.call('ZREM', p .. ':running', m)
+    redis.call('HSET', jk, 'last_error', 'its worker stopped while running it', 'run_at', now)
+    if tonumber(j[3]) >= tonumber(j[4]) then
+      redis.call('HSET', jk, 'state', 'dead', 'finished_at', now)
+      redis.call('ZADD', p .. ':finished', now, m)
+      move(p, id, q, 'running', 'dead')
+      release(p, id)
+    else
+      redis.call('HSET', jk, 'state', 'ready')
+      move(p, id, q, 'running', 'ready')
+      wait(p, id, q, pri, now)
+    end
+    n = n + 1
+  end
+end
+return n
+"""
+
+// Done and cancelled jobs that finished before a moment: removed.
+let PRUNE_LUA = PRELUDE + "\n" + """
+local p, before = ARGV[1], tonumber(ARGV[2])
+local n = 0
+for _, m in ipairs(redis.call('ZRANGEBYSCORE', p .. ':finished', '-inf', '(' .. before)) do
+  local id = tostring(tonumber(m))
+  local st = redis.call('HGET', p .. ':job:' .. id, 'state')
+  if st == 'done' or st == 'cancelled' then n = n + drop(p, id) end
+end
+return n
+"""
+
+// Adds to a counter, kept ms from when it's made (0 for always).
+let ADD_LUA = """
+local new = redis.call('EXISTS', KEYS[1]) == 0
+local v = redis.call('INCRBY', KEYS[1], ARGV[1])
+if new and tonumber(ARGV[2]) > 0 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end
+return v
+"""
+
+// Adds to the end of a list, kept ms from when it's made: its length.
+let APPEND_LUA = """
+local n = redis.call('RPUSH', KEYS[1], ARGV[1])
+if n == 1 and tonumber(ARGV[2]) > 0 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end
+return n
+"""
+
+// Takes a whole list.
+let TAKE_LUA = """
+local xs = redis.call('LRANGE', KEYS[1], 0, -1)
+redis.call('DEL', KEYS[1])
+return xs
+"""

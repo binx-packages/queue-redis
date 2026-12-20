@@ -1,0 +1,8 @@
+{
+  "name": "queue_redis",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "queue": "github.com/binx-packages/queue@main",
+    "redis": "github.com/binx-packages/redis@main"
+  }
+}

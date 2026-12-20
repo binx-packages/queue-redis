@@ -1,0 +1,35 @@
+# Every push and pull request runs the package's tests against a real Redis
+# and a Redis Cluster (and Valkey), one job per supported version, with 100% coverage required
+# (test.sh). Once a week too, so a new release of Redis or of BinX that
+# breaks something shows up even when nothing here changed.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 6 * * 1"
+
+jobs:
+  redis:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["redis:6.2-alpine", "redis:7.2-alpine", "redis:7.4-alpine", "redis:8-alpine", "valkey/valkey:8-alpine"]
+    steps:
+      - uses: actions/checkout@v7
+
+      # BinX from its source, until it has releases to install.
+      - uses: actions/checkout@v7
+        with:
+          repository: binx-lang/compiler
+          path: .compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo build --release --manifest-path .compiler/Cargo.toml
+      - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
+
+      - run: REDIS_IMAGE=${{ matrix.image }} ./test.sh

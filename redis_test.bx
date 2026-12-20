@@ -1,0 +1,161 @@
+/*
+  The Redis store against a real server (./test.sh starts it): the same
+  checks as every store, two programs' workers on one server, a worker
+  woken at once, prefixes, and a server that's down. Each test has its own
+  prefix, so they run at the same time.
+*/
+
+import queue
+import queue_redis
+import redis
+import time
+
+let URL = "redis://127.0.0.1:56479"
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
+}
+
+fn test_the_redis_store() -> ! {
+  let s = queue_redis.on_redis_with(URL, "check")?
+  queue.check_store(s)?
+  closed(s)
+}
+
+// Records each payload once in a Redis set: a job run twice is a failure.
+fn record_once(prefix: String) -> fn(queue.Job) -> ! {
+  fn(j: queue.Job) -> ! {
+    let db = redis.connect(URL)?
+    let added = db.do(["SADD", "{prefix}:ran", j.payload]) catch e {
+      db.close()
+      return e
+    }
+    db.close()
+    if (added.int() ?? 0) != 1 {
+      return Failed("ran twice: {j.payload}")
+    }
+  }
+}
+
+// Two stores (as two programs would have), three workers each: every job
+// runs once.
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let s1 = queue_redis.on_redis_with(URL, "two-workers")?
+  let s2 = queue_redis.on_redis_with(URL, "two-workers")?
+  for i in 0..60 {
+    let _ = queue.push(s1, queue.job("once", "job {i}").tries(1))?
+  }
+  let a = queue.worker(s1).handle("once", record_once("two-workers")).serve("default", 3).poll_every(20).start()?
+  let b = queue.worker(s2).handle("once", record_once("two-workers")).serve("default", 3).poll_every(20).start()?
+
+  let until = time.now_ms() + 20_000
+  var done = 0
+  while done < 60 and time.now_ms() < until {
+    time.sleep(50)
+    done = (queue.counts(s1)?)["default/done"] ?? 0
+  }
+  assert_eq(done, 60)
+  assert_eq((queue.counts(s1)?)["default/dead"] ?? 0, 0)
+  let db = redis.connect(URL)?
+  assert_eq(db.do(["SCARD", "two-workers:ran"])?.int() ?? 0, 60)
+  let _ = db.do(["DEL", "two-workers:ran"])?
+  db.close()
+
+  a.stop()
+  b.stop()
+  closed(s1)
+  closed(s2)
+}
+
+// A worker hears of a job at once (pub/sub): with a poll every 60
+// seconds, it still runs within moments, pushed from another store too.
+fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
+  let s = queue_redis.on_redis_with(URL, "woken")?
+  let other = queue_redis.on_redis_with(URL, "woken")?
+  let r = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).serve("woken", 1).poll_every(60_000).start()?
+  time.sleep(200)
+  let id = queue.push(other, queue.job("ok", "").on_queue("woken"))?
+  let until = time.now_ms() + 5_000
+  var st = "ready"
+  while st != "done" and time.now_ms() < until {
+    time.sleep(10)
+    st = (queue.find(s, id)? ?? panic("gone")).state
+  }
+  assert_eq(st, "done")
+  r.stop()
+  closed(s)
+  closed(other)
+}
+
+// A store on a connection you hold: everything works, its workers woken
+// through the same connection.
+fn test_a_store_on_your_own_connection() -> ! {
+  let db = redis.pool(URL, 2)?
+  let s = queue_redis.store_with(db, "own-connection")
+  let wake = s.wake
+  let w = wake(["own"])? ?? panic("no wake")
+  let id = queue.push(s, queue.job("mine", "x").on_queue("own"))?
+  assert_eq(w.ch.receive_within(5_000) ?? "nothing", "own")
+  let stop = w.stop
+  stop()
+  assert_eq((queue.find(s, id)? ?? panic("gone")).kind, "mine")
+  assert_eq(queue.delete(s, id)?, true)
+  let plain = queue_redis.store(db)
+  assert_eq(plain.name, "redis")
+  db.close()
+}
+
+// ================================================================ a cluster
+
+let CLUSTER = ["redis://127.0.0.1:45491", "redis://127.0.0.1:45492"]
+
+// On a cluster of three masters: every key of a script on one node (the
+// hash tag), so the same checks pass, and a worker is woken through it.
+fn test_the_store_on_a_cluster() -> ! {
+  let db = redis.cluster(CLUSTER, 4)?
+  let s = queue_redis.store_with(db, "on-cluster")
+  queue.check_store(s)?
+
+  let r = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).serve("clustered", 1).poll_every(60_000).start()?
+  time.sleep(200)
+  let id = queue.push(s, queue.job("ok", "").on_queue("clustered"))?
+  let until = time.now_ms() + 5_000
+  var st = "ready"
+  while st != "done" and time.now_ms() < until {
+    time.sleep(10)
+    st = (queue.find(s, id)? ?? panic("gone")).state
+  }
+  assert_eq(st, "done")
+  r.stop()
+  db.close()
+}
+
+// Every key carries one hash tag, so a script's keys are on one node of a
+// cluster: braces are added when the prefix has none.
+fn test_prefixes_are_hash_tags() {
+  assert_eq(queue_redis.tagged("shop"), "\{shop}")
+  assert_eq(queue_redis.tagged("\{shop}"), "\{shop}")
+  assert_eq(queue_redis.tagged("\{shop}-jobs"), "\{shop}-jobs")
+}
+
+// Two prefixes on one server never see each other's jobs.
+fn test_prefixes_keep_apps_apart() -> ! {
+  let a = queue_redis.on_redis_with(URL, "app-a")?
+  let b = queue_redis.on_redis_with(URL, "app-b")?
+  let _ = queue.clear(a, "", "")?
+  let _ = queue.clear(b, "", "")?
+  let _ = queue.push(a, queue.job("x", "1"))?
+  assert_eq((queue.counts(a)?)["default/ready"] ?? 0, 1)
+  assert_eq((queue.counts(b)?)["default/ready"] ?? 0, 0)
+  closed(a)
+  closed(b)
+}
+
+// A server that isn't there fails at once, saying so.
+fn test_a_redis_store_that_cant_connect() {
+  match queue_redis.on_redis("redis://127.0.0.1:1") {
+    ok(_) -> panic("it connected")
+    err(e) -> assert_eq(e.message.starts_with("redis: "), true)
+  }
+}
