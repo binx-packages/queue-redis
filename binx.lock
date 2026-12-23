@@ -3,8 +3,8 @@
   "packages": {
     "github.com/binx-packages/postgres": {
       "version": "main",
-      "commit": "a911129804b2f2001a370d138299a330b3cba4b3",
-      "sha256": "2d59613a1e31fc37eb945be760e754390ecd3f30eab44d29bc5ff758b7abbbf6"
+      "commit": "810b6c77c572e048a244174501640b230e706c65",
+      "sha256": "8f0d99cea27268103368c313ab15ee44af21c2087eee8856ed2def3c907945da"
     },
     "github.com/binx-packages/queue": {
       "version": "main",
@@ -13,8 +13,8 @@
     },
     "github.com/binx-packages/redis": {
       "version": "main",
-      "commit": "2684de7f7ecdfd72f3d00090d9056ae801634a07",
-      "sha256": "16abf8184e63f4ed7f4a52ca55e52ef43ff5c443d2cc0bbcd467f3fa649d61c1"
+      "commit": "697c0ef43ada957123751be66f0afa820a680f45",
+      "sha256": "c2ccc0114156c9044982388a31cc781fb2388f1e6b185d058676e41f2f475e15"
     }
   }
 }
