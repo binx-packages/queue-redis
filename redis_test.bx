@@ -96,7 +96,7 @@ fn test_a_store_on_your_own_connection() -> ! {
   let wake = s.wake
   let w = wake(["own"])? ?? panic("no wake")
   let id = queue.push(s, queue.job("mine", "x").on_queue("own"))?
-  assert_eq(w.ch.receive_within(5_000) ?? "nothing", "own")
+  assert_eq(w.ch.receive_within(5_000).value() ?? "nothing", "own")
   let stop = w.stop
   stop()
   assert_eq((queue.find(s, id)? ?? panic("gone")).kind, "mine")
