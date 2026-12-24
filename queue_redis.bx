@@ -111,129 +111,129 @@ private fn redis_store(db: redis.Conn, prefix: String) -> queue.Store {
 
   let c = queue.Coord(
     fn(key: String, ms: Int) -> Bool! {
-    var args = ["SET", "{p}:kv:{key}", "locked", "NX"]
-    if ms > 0 {
-      args.push("PX")
-      args.push("{ms}")
-    }
-    let r = db.do(args)?
-    (r.text() ?? "") == "OK"
-  },
+      var args = ["SET", "{p}:kv:{key}", "locked", "NX"]
+      if ms > 0 {
+        args.push("PX")
+        args.push("{ms}")
+      }
+      let r = db.do(args)?
+      (r.text() ?? "") == "OK"
+    },
     fn(key: String) -> ! {
-    let _ = db.do(["DEL", "{p}:kv:{key}"])?
-  },
+      let _ = db.do(["DEL", "{p}:kv:{key}"])?
+    },
     fn(key: String, by: Int, ms: Int) -> Int! {
-    let r = db.eval(k.add, ["{p}:kv:{key}"], ["{by}", "{ms}"])?
-    r.int() ?? 0
-  },
+      let r = db.eval(k.add, ["{p}:kv:{key}"], ["{by}", "{ms}"])?
+      r.int() ?? 0
+    },
     fn(key: String) -> String?! {
-    let r = db.do(["GET", "{p}:kv:{key}"])?
-    r.text()
-  },
+      let r = db.do(["GET", "{p}:kv:{key}"])?
+      r.text()
+    },
     fn(key: String, value: String, ms: Int) -> ! {
-    // A value replaces a list of the same name, as on the other stores.
-    let _ = db.do(["DEL", "{p}:list:{key}"])?
-    var args = ["SET", "{p}:kv:{key}", value]
-    if ms > 0 {
-      args.push("PX")
-      args.push("{ms}")
-    }
-    let _ = db.do(args)?
-  },
+      // A value replaces a list of the same name, as on the other stores.
+      let _ = db.do(["DEL", "{p}:list:{key}"])?
+      var args = ["SET", "{p}:kv:{key}", value]
+      if ms > 0 {
+        args.push("PX")
+        args.push("{ms}")
+      }
+      let _ = db.do(args)?
+    },
     fn(key: String) -> ! {
-    let _ = db.do(["DEL", "{p}:kv:{key}", "{p}:list:{key}"])?
-  },
+      let _ = db.do(["DEL", "{p}:kv:{key}", "{p}:list:{key}"])?
+    },
     fn(key: String, value: String, ms: Int) -> Int! {
-    let r = db.eval(k.append, ["{p}:list:{key}"], [value, "{ms}"])?
-    r.int() ?? 0
-  },
+      let r = db.eval(k.append, ["{p}:list:{key}"], [value, "{ms}"])?
+      r.int() ?? 0
+    },
     fn(key: String) -> String?! {
-    let r = db.do(["LPOP", "{p}:list:{key}"])?
-    r.text()
-  },
+      let r = db.do(["LPOP", "{p}:list:{key}"])?
+      r.text()
+    },
     fn(key: String) -> List[String]! {
-    let r = db.eval(k.take, ["{p}:list:{key}"], [])?
-    r.strings()
-  },
+      let r = db.eval(k.take, ["{p}:list:{key}"], [])?
+      r.strings()
+    },
   )
 
   queue.Store(
     "redis",
     fn(jobs: List[queue.Job]) -> List[Int]! { push(db, k, p, jobs) },
     fn(name: String, n: Int) -> List[queue.Job]! {
-    let r = db.eval(k.claim, [p], [p, "{time.now().unix_ms()}", name, "{n}"])?
-    var jobs: List[queue.Job] = []
-    for x in r.list() {
-      jobs.push(job_of(fields(x)))
-    }
-    jobs
-  },
-    fn(j: queue.Job, f: queue.Finish) -> ! {
-    var done = j
-    done.exceptions = f.errors
-    let back = if f.counted { 0 } else { 1 }
-    let _ = db.eval(k.finish, [p], [p, "{time.now().unix_ms()}", "{j.id}", f.state, f.error, f.result,
-      queue.options_of(done), "{back}", "{f.retry_in_ms}"])?
-  },
-    fn(id: Int, progress: String) -> ! {
-    let _ = db.eval(k.touch, [p], [p, "{id}", progress])?
-  },
-    fn(id: Int) -> queue.Stored?! {
-    let r = db.do(["HGETALL", "{p}:job:{id}"])?
-    let f = fields(r)
-    if f.len() == 0 {
-      return none
-    }
-    stored_of(f)
-  },
-    fn(state: String, name: String, n: Int) -> List[queue.Stored]! {
-    let r = db.eval(k.list, [p], [p, state, name, "{n}"])?
-    var out: List[queue.Stored] = []
-    for x in r.list() {
-      out.push(stored_of(fields(x)))
-    }
-    out
-  },
-    fn(id: Int, what: String) -> Bool! {
-    if what != "retry" and what != "cancel" and what != "delete" {
-      return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
-    }
-    let r = db.eval(k.change, [p], [p, "{time.now().unix_ms()}", "{id}", what])?
-    (r.int() ?? 0) == 1
-  },
-    fn(name: String, state: String) -> Int! {
-    let r = db.eval(k.clear, [p], [p, name, state])?
-    r.int() ?? 0
-  },
-    fn() -> Map[String, Int]! {
-    let r = db.do(["HGETALL", "{p}:counts"])?
-    let all = r.map()
-    var out: Map[String, Int] = {}
-    for name in all.keys() {
-      let n = (all[name] ?? redis.Nil).int() ?? 0
-      if n > 0 {
-        out[name] = n
+      let r = db.eval(k.claim, [p], [p, "{time.now().unix_ms()}", name, "{n}"])?
+      var jobs: List[queue.Job] = []
+      for x in r.list() {
+        jobs.push(job_of(fields(x)))
       }
-    }
-    out
-  },
+      jobs
+    },
+    fn(j: queue.Job, f: queue.Finish) -> ! {
+      var done = j
+      done.exceptions = f.errors
+      let back = if f.counted { 0 } else { 1 }
+      let _ = db.eval(k.finish, [p], [p, "{time.now().unix_ms()}", "{j.id}", f.state, f.error, f.result,
+        queue.options_of(done), "{back}", "{f.retry_in_ms}"])?
+    },
+    fn(id: Int, progress: String) -> ! {
+      let _ = db.eval(k.touch, [p], [p, "{id}", progress])?
+    },
+    fn(id: Int) -> queue.Stored?! {
+      let r = db.do(["HGETALL", "{p}:job:{id}"])?
+      let f = fields(r)
+      if f.len() == 0 {
+        return none
+      }
+      stored_of(f)
+    },
+    fn(state: String, name: String, n: Int) -> List[queue.Stored]! {
+      let r = db.eval(k.list, [p], [p, state, name, "{n}"])?
+      var out: List[queue.Stored] = []
+      for x in r.list() {
+        out.push(stored_of(fields(x)))
+      }
+      out
+    },
+    fn(id: Int, what: String) -> Bool! {
+      if what != "retry" and what != "cancel" and what != "delete" {
+        return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+      }
+      let r = db.eval(k.change, [p], [p, "{time.now().unix_ms()}", "{id}", what])?
+      (r.int() ?? 0) == 1
+    },
+    fn(name: String, state: String) -> Int! {
+      let r = db.eval(k.clear, [p], [p, name, state])?
+      r.int() ?? 0
+    },
+    fn() -> Map[String, Int]! {
+      let r = db.do(["HGETALL", "{p}:counts"])?
+      let all = r.map()
+      var out: Map[String, Int] = {}
+      for name in all.keys() {
+        let n = (all[name] ?? redis.Nil).int() ?? 0
+        if n > 0 {
+          out[name] = n
+        }
+      }
+      out
+    },
     fn(grace: Int) -> Int! {
-    let r = db.eval(k.rescue, [p], [p, "{time.now().unix_ms()}", "{grace}"])?
-    r.int() ?? 0
-  },
+      let r = db.eval(k.rescue, [p], [p, "{time.now().unix_ms()}", "{grace}"])?
+      r.int() ?? 0
+    },
     fn(ms: Int) -> Int! {
-    let r = db.eval(k.prune, [p], [p, "{time.now().unix_ms() - ms}"])?
-    r.int() ?? 0
-  },
+      let r = db.eval(k.prune, [p], [p, "{time.now().unix_ms() - ms}"])?
+      r.int() ?? 0
+    },
     fn(names: List[String]) -> queue.Wake?! {
-    // Through the connection's own address: a pool, a cluster (where
-    // every node passes the message on) or a ring.
-    let sub = db.subscribe(["{p}:wake"])?
-    let out: Channel[String] = channel()
-    spawn forward(sub, names, out)
-    // Closing the subscriber ends `forward`, which closes `out`.
-    queue.Wake(out, fn() { sub.close() })
-  },
+      // Through the connection's own address: a pool, a cluster (where
+      // every node passes the message on) or a ring.
+      let sub = db.subscribe(["{p}:wake"])?
+      let out: Channel[String] = channel()
+      spawn forward(sub, names, out)
+      // Closing the subscriber ends `forward`, which closes `out`.
+      queue.Wake(out, fn() { sub.close() })
+    },
     c,
     fn() {},
   )
