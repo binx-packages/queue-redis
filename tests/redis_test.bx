@@ -10,7 +10,7 @@ import queue_redis
 import redis
 import time
 
-let URL = "redis://127.0.0.1:56479"
+let URL = "redis://127.0.0.1:26479"
 
 fn closed(s: queue.Store) {
   let close = s.close
@@ -108,7 +108,7 @@ fn test_a_store_on_your_own_connection() -> ! {
 
 // ================================================================ a cluster
 
-let CLUSTER = ["redis://127.0.0.1:45491", "redis://127.0.0.1:45492"]
+let CLUSTER = ["redis://127.0.0.1:15491", "redis://127.0.0.1:15492"]
 
 // On a cluster of three masters: every key of a script on one node (the
 // hash tag), so the same checks pass, and a worker is woken through it.
