@@ -172,7 +172,7 @@ private fn redis_store(db: redis.Conn, prefix: String) -> queue.Store {
       var done = j
       done.exceptions = f.errors
       let back = if f.counted { 0 } else { 1 }
-      let _ = db.eval(k.finish, [p], [p, "{time.now().unix_ms()}", "{j.id}", f.state, f.error, f.result,
+      let _ = db.eval(k.finish, [p], [p, "{time.now().unix_ms()}", "{j.id}", f.state.text(), f.error, f.result,
         queue.options_of(done), "{back}", "{f.retry_in_ms}"])?
     },
     fn(id: Int, progress: String) -> ! {
@@ -184,25 +184,22 @@ private fn redis_store(db: redis.Conn, prefix: String) -> queue.Store {
       if f.len() == 0 {
         return none
       }
-      stored_of(f)
+      stored_of(f)?
     },
-    fn(state: String, name: String, n: Int) -> List[queue.Stored]! {
-      let r = db.eval(k.list, [p], [p, state, name, "{n}"])?
+    fn(state: queue.State?, name: String, n: Int) -> List[queue.Stored]! {
+      let r = db.eval(k.list, [p], [p, state_text(state), name, "{n}"])?
       var out: List[queue.Stored] = []
       for x in r.list() {
-        out.push(stored_of(fields(x)))
+        out.push(stored_of(fields(x))?)
       }
       out
     },
-    fn(id: Int, what: String) -> Bool! {
-      if what != "retry" and what != "cancel" and what != "delete" {
-        return Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
-      }
-      let r = db.eval(k.change, [p], [p, "{time.now().unix_ms()}", "{id}", what])?
+    fn(id: Int, what: queue.Change) -> Bool! {
+      let r = db.eval(k.change, [p], [p, "{time.now().unix_ms()}", "{id}", what.text()])?
       (r.int() ?? 0) == 1
     },
-    fn(name: String, state: String) -> Int! {
-      let r = db.eval(k.clear, [p], [p, name, state])?
+    fn(name: String, state: queue.State?) -> Int! {
+      let r = db.eval(k.clear, [p], [p, name, state_text(state)])?
       r.int() ?? 0
     },
     fn() -> Map[String, Int]! {
@@ -290,9 +287,9 @@ private fn job_of(f: Map[String, String]) -> queue.Job {
   queue.with_options(j, f["options"] ?? "")
 }
 
-private fn stored_of(f: Map[String, String]) -> queue.Stored {
+private fn stored_of(f: Map[String, String]) -> queue.Stored! {
   let j = job_of(f)
-  queue.Stored(j.id, j.queue, j.kind, j.payload, f["state"] ?? "", j.attempt, j.max_attempts,
+  queue.Stored(j.id, j.queue, j.kind, j.payload, queue.State.from(f["state"] ?? "")?, j.attempt, j.max_attempts,
     f["last_error"] ?? "", f["result"] ?? "", f["progress"] ?? "", num(f, "run_at", 0), j.meta)
 }
 
@@ -601,3 +598,11 @@ local xs = redis.call('LRANGE', KEYS[1], 0, -1)
 redis.call('DEL', KEYS[1])
 return xs
 """
+
+// A state as the database has it; `""` for any.
+private fn state_text(state: queue.State?) -> String {
+  match state {
+    some(s) -> s.text()
+    none -> ""
+  }
+}

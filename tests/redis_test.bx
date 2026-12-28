@@ -77,8 +77,8 @@ fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
   time.sleep(200)
   let id = queue.push(other, queue.job("ok", "").on_queue("woken"))?
   let until = time.now_ms() + 5_000
-  var st = "ready"
-  while st != "done" and time.now_ms() < until {
+  var st = queue.Ready
+  while st != queue.Done and time.now_ms() < until {
     time.sleep(10)
     st = (queue.find(s, id)? ?? panic("gone")).state
   }
@@ -121,8 +121,8 @@ fn test_the_store_on_a_cluster() -> ! {
   time.sleep(200)
   let id = queue.push(s, queue.job("ok", "").on_queue("clustered"))?
   let until = time.now_ms() + 5_000
-  var st = "ready"
-  while st != "done" and time.now_ms() < until {
+  var st = queue.Ready
+  while st != queue.Done and time.now_ms() < until {
     time.sleep(10)
     st = (queue.find(s, id)? ?? panic("gone")).state
   }
@@ -143,8 +143,8 @@ fn test_prefixes_are_hash_tags() {
 fn test_prefixes_keep_apps_apart() -> ! {
   let a = queue_redis.on_redis_with(URL, "app-a")?
   let b = queue_redis.on_redis_with(URL, "app-b")?
-  let _ = queue.clear(a, "", "")?
-  let _ = queue.clear(b, "", "")?
+  let _ = queue.clear(a, "", none)?
+  let _ = queue.clear(b, "", none)?
   let _ = queue.push(a, queue.job("x", "1"))?
   assert_eq((queue.counts(a)?)["default/ready"] ?? 0, 1)
   assert_eq((queue.counts(b)?)["default/ready"] ?? 0, 0)
