@@ -12,9 +12,9 @@
       "sha256": "823175bbd530fccc82450a92695fbb8c60919a93e30f25d7d17dc6b5a62a27e7"
     },
     "github.com/binx-packages/queue": {
-      "version": "v0.3.0",
-      "commit": "e61ed76339919f3bc7052984d5a126317bd3a78d",
-      "sha256": "69bbd9998c92372031b175f1ccb8e3fa4638fd66a4087d520a3befba0e97a321"
+      "version": "v0.3.2",
+      "commit": "6f6100a4cd91ae5a445be48b806b680b7932a1e1",
+      "sha256": "a36fe107f5dbaa6d215599feb11a327b1cfaf35805144e79e789c4ae925b9d06"
     },
     "github.com/binx-packages/redis": {
       "version": "v0.2.1",

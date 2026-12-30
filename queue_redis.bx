@@ -173,7 +173,7 @@ private fn redis_store(db: redis.Conn, prefix: String) -> queue.Store {
       done.exceptions = f.errors
       let back = if f.counted { 0 } else { 1 }
       let _ = db.eval(k.finish, [p], [p, "{time.now().unix_ms()}", "{j.id}", f.state.text(), f.error, f.result,
-        queue.options_of(done), "{back}", "{f.retry_in_ms}"])?
+        queue.options_of(done), "{back}", "{f.retry_in_ms}", "{j.attempt}"])?
     },
     fn(id: Int, progress: String) -> ! {
       let _ = db.eval(k.touch, [p], [p, "{id}", progress])?
@@ -419,12 +419,14 @@ end
 return out
 """
 
-// How a running job's attempt ended; a job that isn't running is left.
+// How a running job's attempt ended. A job that isn't running is left, and so is
+// one on another attempt: it was taken from this worker, too slow, and given to
+// another.
 let FINISH_LUA = PRELUDE + "\n" + """
 local p, now, id, st = ARGV[1], tonumber(ARGV[2]), ARGV[3], ARGV[4]
 local jk = p .. ':job:' .. id
-local j = redis.call('HMGET', jk, 'state', 'queue', 'priority')
-if j[1] ~= 'running' then return 0 end
+local j = redis.call('HMGET', jk, 'state', 'queue', 'priority', 'attempt')
+if j[1] ~= 'running' or j[4] ~= ARGV[10] then return 0 end
 local q, pri, m = j[2], j[3], member(id)
 -- An attempt that didn't count is given back (never "-0": Redis 6.2's
 -- Lua writes it that way, and HINCRBY refuses it).
