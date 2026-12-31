@@ -2,8 +2,8 @@
   "name": "queue_redis",
   "license": "Apache-2.0",
   "dependencies": {
-    "queue": "github.com/binx-packages/queue@0.3.2",
-    "redis": "github.com/binx-packages/redis@0.2.1"
+    "queue": "github.com/binx-packages/queue@0.3.4",
+    "redis": "github.com/binx-packages/redis@0.2.2"
   },
   "permissions": {
     "postgres": [
