@@ -12,8 +12,8 @@
       "sha256": "5638d5ff7c87ea8d0cec5839a6cffbc35b2ee616402a5b33fe9f612c4c753b98"
     },
     "github.com/binx-packages/queue": {
-      "version": "v0.3.4",
-      "commit": "b26e139925d1724cfa23773da80fdfdc13591b8c",
+      "version": "v0.3.6",
+      "commit": "cf15e3812fe63d5f9fd7ce3bc9a9c67bd55b75b8",
       "sha256": "4455ecd2c42224bab5f439f6d7a20004b6b56d0cfa15dd823ed34ee41713d22a"
     },
     "github.com/binx-packages/redis": {
