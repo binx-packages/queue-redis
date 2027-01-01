@@ -57,4 +57,4 @@ until docker exec "$name-cluster" redis-cli -p 15491 cluster info 2>/dev/null | 
   sleep 0.5
 done
 
-binx test --coverage --min 100 "$@"
+binx test --coverage --min 100 --timeout 60 "$@"
