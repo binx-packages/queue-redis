@@ -2,7 +2,7 @@
   "name": "queue_redis",
   "license": "Apache-2.0",
   "dependencies": {
-    "queue": "github.com/binx-packages/queue@0.3.4",
+    "queue": "github.com/binx-packages/queue@wip",
     "redis": "github.com/binx-packages/redis@0.2.2"
   },
   "permissions": {
