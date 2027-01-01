@@ -23,6 +23,8 @@
     p:all                  every job, by id
     p:running              running jobs, by when they started (rescue)
     p:finished             finished jobs, by when (prune)
+    p:lost                 dead jobs whose worker stopped in their last try,
+                           until a worker sees to what follows them
     p:held                 unique keys and the job holding each
     p:counts               jobs per queue and state ("emails/ready")
     p:kv:<key>, p:list:<key>   locks, counters, values and lists (Coord)
@@ -93,6 +95,7 @@ type Scripts {
   clear: redis.Script
   rescue: redis.Script
   prune: redis.Script
+  lost: redis.Script
   add: redis.Script
   append: redis.Script
   take: redis.Script
@@ -101,7 +104,7 @@ type Scripts {
 private fn scripts() -> Scripts {
   Scripts(redis.script(PUSH_LUA), redis.script(CLAIM_LUA), redis.script(FINISH_LUA),
     redis.script(TOUCH_LUA), redis.script(LIST_LUA), redis.script(CHANGE_LUA),
-    redis.script(CLEAR_LUA), redis.script(RESCUE_LUA), redis.script(PRUNE_LUA),
+    redis.script(CLEAR_LUA), redis.script(RESCUE_LUA), redis.script(PRUNE_LUA), redis.script(LOST_LUA),
     redis.script(ADD_LUA), redis.script(APPEND_LUA), redis.script(TAKE_LUA))
 }
 
@@ -219,7 +222,7 @@ private fn redis_store(db: redis.Conn, prefix: String) -> queue.Store {
       r.int() ?? 0
     },
     fn(ms: Int) -> Int! {
-      let r = db.eval(k.prune, [p], [p, "{time.now().unix_ms() - ms}"])?
+      let r = db.eval(k.prune, [p], [p, "{time.now().unix_ms() - ms}", "{time.now().unix_ms()}"])?
       r.int() ?? 0
     },
     fn(names: List[String]) -> queue.Wake?! {
@@ -233,6 +236,10 @@ private fn redis_store(db: redis.Conn, prefix: String) -> queue.Store {
     },
     c,
     fn() {},
+    fn() -> List[queue.Job]! {
+      let r = db.eval(k.lost, [p], [p])?
+      r.list().map(fn(x) => job_of(fields(x)))
+    },
   )
 }
 
@@ -339,6 +346,13 @@ local function release(p, id)
   end
 end
 
+-- Whether the job's unique key is held for a time that isn't over, whatever
+-- happens to the job.
+local function held_for_a_time(p, id, now)
+  local h = redis.call('HMGET', p .. ':job:' .. id, 'unique_hold', 'hold_until')
+  return h[1] and h[1] ~= '' and h[2] and h[2] ~= '' and tonumber(h[2]) > now
+end
+
 local function drop(p, id)
   local jk = p .. ':job:' .. id
   local j = redis.call('HMGET', jk, 'queue', 'state', 'priority')
@@ -349,6 +363,7 @@ local function drop(p, id)
   redis.call('ZREM', p .. ':state:' .. j[2], m)
   redis.call('ZREM', p .. ':running', m)
   redis.call('ZREM', p .. ':finished', m)
+  redis.call('ZREM', p .. ':lost', m)
   redis.call('ZREM', p .. ':all', m)
   count(p, j[1], j[2], -1)
   redis.call('DEL', jk)
@@ -441,7 +456,7 @@ if st == 'ready' then
 else
   redis.call('HSET', jk, 'finished_at', now)
   redis.call('ZADD', p .. ':finished', now, m)
-  if st == 'dead' or st == 'cancelled' then release(p, id) end
+  if (st == 'dead' or st == 'cancelled') and not held_for_a_time(p, id, now) then release(p, id) end
 end
 return 1
 """
@@ -496,6 +511,7 @@ if what == 'retry' then
   if st ~= 'dead' and st ~= 'cancelled' then return 0 end
   redis.call('HSET', jk, 'state', 'ready', 'attempt', 0, 'run_at', now, 'finished_at', '')
   redis.call('ZREM', p .. ':finished', m)
+  redis.call('ZREM', p .. ':lost', m)
   move(p, id, q, st, 'ready')
   wait(p, id, q, pri, now)
   if key and key ~= '' and not redis.call('HGET', p .. ':held', key) then
@@ -511,7 +527,7 @@ if what == 'cancel' then
   redis.call('HSET', jk, 'state', 'cancelled', 'finished_at', now)
   redis.call('ZADD', p .. ':finished', now, m)
   move(p, id, q, 'ready', 'cancelled')
-  release(p, id)
+  if not held_for_a_time(p, id, now) then release(p, id) end
   return 1
 end
 if st == 'running' then return 0 end
@@ -554,8 +570,9 @@ for _, m in ipairs(redis.call('ZRANGEBYSCORE', p .. ':running', '-inf', now - gr
     if tonumber(j[3]) >= tonumber(j[4]) then
       redis.call('HSET', jk, 'state', 'dead', 'finished_at', now)
       redis.call('ZADD', p .. ':finished', now, m)
+      redis.call('ZADD', p .. ':lost', now, m)
       move(p, id, q, 'running', 'dead')
-      release(p, id)
+      if not held_for_a_time(p, id, now) then release(p, id) end
     else
       redis.call('HSET', jk, 'state', 'ready')
       move(p, id, q, 'running', 'ready')
@@ -567,14 +584,26 @@ end
 return n
 """
 
-// Done and cancelled jobs that finished before a moment: removed.
+// Jobs that the rescue found dead: each given once.
+let LOST_LUA = """
+local p = ARGV[1]
+local out = \{}
+for _, m in ipairs(redis.call('ZRANGE', p .. ':lost', 0, -1)) do
+  table.insert(out, redis.call('HGETALL', p .. ':job:' .. tonumber(m)))
+end
+redis.call('DEL', p .. ':lost')
+return out
+"""
+
+// Done and cancelled jobs that finished before a moment: removed. One whose
+// `unique_for` isn't over stays, as it holds the key.
 let PRUNE_LUA = PRELUDE + "\n" + """
-local p, before = ARGV[1], tonumber(ARGV[2])
+local p, before, now = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
 local n = 0
 for _, m in ipairs(redis.call('ZRANGEBYSCORE', p .. ':finished', '-inf', '(' .. before)) do
   local id = tostring(tonumber(m))
   local st = redis.call('HGET', p .. ':job:' .. id, 'state')
-  if st == 'done' or st == 'cancelled' then n = n + drop(p, id) end
+  if (st == 'done' or st == 'cancelled') and not held_for_a_time(p, id, now) then n = n + drop(p, id) end
 end
 return n
 """

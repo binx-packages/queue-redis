@@ -62,6 +62,7 @@ Every change to a job is one Lua script, which Redis runs whole: two workers nev
 | `p:prios:<queue>` | The priorities with jobs waiting, lowest first |
 | `p:state:<state>`, `p:all` | Jobs in each state, and every job, by id |
 | `p:running`, `p:finished` | Running jobs by when they started (to rescue them), finished ones by when (to prune them) |
+| `p:lost` | Dead jobs whose worker stopped in their last try, until a worker sees to what waits for them (a sequence, a batch) |
 | `p:held` | Unique keys and the job holding each |
 | `p:counts` | Jobs per queue and state |
 | `p:kv:<key>`, `p:list:<key>` | Locks, counters, values and lists (for limits, batches, sequences, `on_one_server`), with Redis's own expiry |
